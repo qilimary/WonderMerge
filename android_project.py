@@ -314,7 +314,7 @@ final class ThemeData {
             {"陨石", "月球", "水星", "火星", "金星", "地球", "海王星", "天王星", "土星", "木星", "星环太阳"},
             {"糖果", "马卡龙", "小圆蛋糕", "汉堡", "热狗", "薯条桶", "冰淇淋", "圆形饼干", "大甜甜圈", "双层蛋糕", "披萨"},
             {"球状菌", "杆状菌", "弧形菌", "螺旋菌", "链球菌", "四联球菌", "荚膜菌", "芽孢菌", "菌落团", "荧光菌群", "共生菌星"},
-            {"露珠", "小水珠", "水滴", "大水珠", "小水潭", "大水潭", "泡泡", "清泉之心", "潮汐水晶", "水花", "大水泡"}
+            {"露珠", "小水珠", "水滴", "大水珠", "泡泡", "小水潭", "大水潭", "清泉之心", "潮汐水晶", "水花", "大水泡"}
     };
 
     static final int[][] PRIMARY = {
@@ -350,8 +350,8 @@ final class ThemeData {
             },
             {
                     Color.rgb(226, 250, 255), Color.rgb(74, 221, 225), Color.rgb(76, 169, 246),
-                    Color.rgb(91, 123, 238), Color.rgb(103, 226, 211), Color.rgb(24, 143, 187),
-                    Color.rgb(243, 156, 222), Color.rgb(83, 224, 207), Color.rgb(133, 164, 255),
+                    Color.rgb(91, 123, 238), Color.rgb(243, 156, 222), Color.rgb(103, 226, 211),
+                    Color.rgb(24, 143, 187), Color.rgb(83, 224, 207), Color.rgb(133, 164, 255),
                     Color.rgb(77, 198, 242), Color.rgb(170, 201, 255)
             }
     };
@@ -389,8 +389,8 @@ final class ThemeData {
             },
             {
                     Color.rgb(126, 203, 220), Color.rgb(16, 136, 163), Color.rgb(25, 93, 183),
-                    Color.rgb(72, 57, 176), Color.rgb(43, 174, 184), Color.rgb(18, 89, 156),
-                    Color.rgb(54, 196, 216), Color.rgb(18, 132, 151), Color.rgb(70, 72, 185),
+                    Color.rgb(72, 57, 176), Color.rgb(54, 196, 216), Color.rgb(43, 174, 184),
+                    Color.rgb(18, 89, 156), Color.rgb(18, 132, 151), Color.rgb(70, 72, 185),
                     Color.rgb(18, 112, 185), Color.rgb(76, 91, 210)
             }
     };
@@ -3266,8 +3266,8 @@ final class OrbRenderer {
         }
         // 水纹独立叠在缓存主体之上，不烘焙进位图，也不逐帧重建渐变。
         if (theme == ThemeData.ThemeKind.WATER) {
-            if (level == 4) drawAnimatedPuddleEdge(canvas, radius, safeAlpha);
-            else if (level == 5) drawAnimatedPondRipples(canvas, radius, safeAlpha);
+            if (level == 5) drawAnimatedPuddleEdge(canvas, radius, safeAlpha);
+            else if (level == 6) drawAnimatedPondRipples(canvas, radius, safeAlpha);
         }
         canvas.restore();
     }
@@ -5810,13 +5810,13 @@ final class OrbRenderer {
                 drawSingleDroplet(canvas, r, alpha, primary, secondary);
                 break;
             case 4:
-                drawPuddleCore(canvas, r, alpha, primary, secondary);
+                drawWaterBubble(canvas, r * 1.21f, alpha, primary, secondary);
                 break;
             case 5:
-                drawWaterPond(canvas, r, alpha, primary, secondary);
+                drawPuddleCore(canvas, r, alpha, primary, secondary);
                 break;
             case 6:
-                drawWaterBubble(canvas, r * 1.21f, alpha, primary, secondary);
+                drawWaterPond(canvas, r, alpha, primary, secondary);
                 break;
             case 7:
                 drawSingleDroplet(canvas, r, alpha, primary, secondary);
