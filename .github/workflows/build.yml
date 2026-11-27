@@ -1,8 +1,8 @@
-name: Build WonderMerge APK (v39)
+name: Build WonderMerge APK (v40)
 
 # 两文件版：本文件放 .github/workflows/build.yml；android_project.py 放仓库根目录。
 # 请移除旧的超大工作流，避免旧文件继续导致解析失败或重复构建。
-# 六主题、玩法、存档兼容与 v38 优化全部保留；碰撞参数没有变化。
+# 六主题与碰撞参数保留；v40 修复触控和回放，优化 AI/缓存并重绘水潭。
 # 构建会生成源码、图标及原始 PCM 音效，再打包并检查 APK。
 
 on:
@@ -38,6 +38,7 @@ jobs:
         run: |
           set -euo pipefail
           test -s android_project.py
+          python3 -m py_compile android_project.py
           python3 android_project.py
 
       - name: Set up Gradle 8.13
@@ -113,12 +114,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cp generated_project/app/build/outputs/apk/debug/app-debug.apk WonderMerge-v39-debug.apk
-          test -s WonderMerge-v39-debug.apk
-          sha256sum WonderMerge-v39-debug.apk
+          cp generated_project/app/build/outputs/apk/debug/app-debug.apk WonderMerge-v40-debug.apk
+          test -s WonderMerge-v40-debug.apk
+          sha256sum WonderMerge-v40-debug.apk
           python3 - <<'WONDERMERGE_VERIFY_APK'
           from zipfile import ZipFile, ZIP_STORED
-          with ZipFile('WonderMerge-v39-debug.apk') as apk:
+          with ZipFile('WonderMerge-v40-debug.apk') as apk:
               sounds = [entry for entry in apk.infolist() if entry.filename.startswith('assets/sounds/') and entry.filename.endswith('.wav')]
               assert len(sounds) == 12, f'Expected 12 sound assets, got {len(sounds)}'
               assert all(entry.compress_type == ZIP_STORED for entry in sounds), 'WAV assets must be uncompressed for SoundPool'
@@ -129,9 +130,8 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
-          name: WonderMerge-v39-APK
-          path: WonderMerge-v39-debug.apk
+          name: WonderMerge-v40-APK
+          path: WonderMerge-v40-debug.apk
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
-
