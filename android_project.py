@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""WonderMerge v39 / 2.19.0 — 配合 .github/workflows/build.yml 使用。
+"""WonderMerge v40 / 2.20.0 — 配合 .github/workflows/build.yml 使用。
 本文件放在仓库根目录，保留完整可读源码；无需额外 Python 库。
 运行：python3 android_project.py（需要 Java 17），生成 generated_project/。
-保留 v38 优化、存档兼容和物理参数；v39 仅改进视觉贴合与构建拆分。
+v40 修复触控、回放与生命周期问题；优化 AI、粒子及缓存，并重绘大小水潭。
 """
 from pathlib import Path
 import math
@@ -66,8 +66,8 @@ android {
         applicationId 'com.qili.wondermerge'
         minSdk 23
         targetSdk 36
-        versionCode 22
-        versionName '2.19.0'
+        versionCode 23
+        versionName '2.20.0'
     }
 
     androidResources {
@@ -161,6 +161,7 @@ import android.window.OnBackInvokedDispatcher;
 
 public final class MainActivity extends Activity {
     private GameView gameView;
+    private boolean gameResumed;
     private OnBackInvokedCallback backCallback;
 
     @Override
@@ -212,6 +213,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        gameResumed = true;
         hideSystemUi();
         if (gameView != null) {
             gameView.resumeLoop();
@@ -220,11 +222,14 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        gameResumed = false;
         if (gameView != null) {
             gameView.pauseLoop();
         }
         super.onPause();
     }
+
+    boolean isGameResumed() { return gameResumed; }
 
     @Override
     protected void onDestroy() {
@@ -345,7 +350,7 @@ final class ThemeData {
             },
             {
                     Color.rgb(226, 250, 255), Color.rgb(74, 221, 225), Color.rgb(76, 169, 246),
-                    Color.rgb(91, 123, 238), Color.rgb(47, 202, 189), Color.rgb(36, 171, 184),
+                    Color.rgb(91, 123, 238), Color.rgb(103, 226, 211), Color.rgb(24, 143, 187),
                     Color.rgb(243, 156, 222), Color.rgb(83, 224, 207), Color.rgb(133, 164, 255),
                     Color.rgb(77, 198, 242), Color.rgb(170, 201, 255)
             }
@@ -384,7 +389,7 @@ final class ThemeData {
             },
             {
                     Color.rgb(126, 203, 220), Color.rgb(16, 136, 163), Color.rgb(25, 93, 183),
-                    Color.rgb(72, 57, 176), Color.rgb(14, 113, 125), Color.rgb(10, 95, 125),
+                    Color.rgb(72, 57, 176), Color.rgb(43, 174, 184), Color.rgb(18, 89, 156),
                     Color.rgb(54, 196, 216), Color.rgb(18, 132, 151), Color.rgb(70, 72, 185),
                     Color.rgb(18, 112, 185), Color.rgb(76, 91, 210)
             }
@@ -428,7 +433,6 @@ final class ThemeData {
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CancellationException;
@@ -592,7 +596,9 @@ final class GameWorld {
     }
 
     private final ArrayList<Body> bodies = new ArrayList<>();
-    private final ArrayList<Particle> particles = new ArrayList<>();
+    private final ArrayList<Particle> particles = new ArrayList<>(MAX_PARTICLES);
+    private final Particle[] particlePool = new Particle[MAX_PARTICLES];
+    private int pooledParticles;
     private final ArrayList<MergeEvent> mergeEvents = new ArrayList<>();
     private final ArrayList<ImpactEvent> impactEvents = new ArrayList<>();
     private final ArrayList<DivisionEvent> divisionEvents = new ArrayList<>();
@@ -710,6 +716,7 @@ final class GameWorld {
 
     void reset() {
         bodies.clear();
+        for (int i = 0; i < particles.size(); i++) recycleParticle(particles.get(i));
         particles.clear();
         mergeEvents.clear();
         impactEvents.clear();
@@ -849,7 +856,7 @@ final class GameWorld {
     }
 
     void update(float dt) {
-        if (dt <= 0f) return;
+        if (dt <= 0f || Float.isNaN(dt) || Float.isInfinite(dt)) return;
         float frameTime = Math.min(dt, 0.05f);
         strongestImpact = 0f;
         impactEventCooldown = Math.max(0f, impactEventCooldown - frameTime);
@@ -884,9 +891,8 @@ final class GameWorld {
         float terminalSpeed = worldWidth * 3.25f;
 
         if (wormholeActive) wormholeAge += dt;
-        Iterator<Body> bodyIterator = bodies.iterator();
-        while (bodyIterator.hasNext()) {
-            Body body = bodyIterator.next();
+        for (int bodyIndex = 0; bodyIndex < bodies.size(); bodyIndex++) {
+            Body body = bodies.get(bodyIndex);
             body.age += dt;
             if (body.beingAbsorbed) {
                 body.mergeOffsetX = 0f;
@@ -908,7 +914,7 @@ final class GameWorld {
                 body.angle = wrapAngle(body.angle + dt * (2.3f + ratio * 5.1f));
                 body.squash = 0f;
                 if (ratio >= 1f) {
-                    bodyIterator.remove();
+                    bodies.remove(bodyIndex--);
                     wormholeTargetId = -1L;
                 }
                 continue;
@@ -1011,8 +1017,8 @@ final class GameWorld {
 
         for (int iteration = 0; iteration < SOLVER_ITERATIONS; iteration++) {
             resolveBodyCollisions(iteration == 0);
-            for (Body body : bodies) {
-                resolveBounds(body, false);
+            for (int i = 0, count = bodies.size(); i < count; i++) {
+                resolveBounds(bodies.get(i), false);
             }
         }
 
@@ -1234,12 +1240,14 @@ final class GameWorld {
 
     private void resolveBodyCollisions(boolean reportImpact) {
         boolean waterPhysics = theme == ThemeData.ThemeKind.WATER;
-        for (int i = 0; i < bodies.size(); i++) {
+        boolean pending = hasPendingMergeTransition();
+        int count = bodies.size();
+        for (int i = 0; i < count; i++) {
             Body a = bodies.get(i);
             if (a.beingAbsorbed) continue;
             for (int j = i + 1; j < bodies.size(); j++) {
                 Body b = bodies.get(j);
-                if (b.beingAbsorbed || isPendingMergePair(a, b)) continue;
+                if (b.beingAbsorbed || (pending && isPendingMergePair(a, b))) continue;
                 float dx = b.x - a.x;
                 float dy = b.y - a.y;
                 float sum = a.radius + b.radius;
@@ -1403,7 +1411,8 @@ final class GameWorld {
 
     private void settleSlowBodies() {
         float floorTolerance = worldWidth * 0.0008f;
-        for (Body body : bodies) {
+        for (int i = 0, count = bodies.size(); i < count; i++) {
+            Body body = bodies.get(i);
             if (body.beingAbsorbed) continue;
             if (body.y + body.radius >= bottom - floorTolerance) {
                 if (Math.abs(body.vy) < worldWidth * 0.018f) body.vy = 0f;
@@ -1432,7 +1441,10 @@ final class GameWorld {
         for (int i = 0; i < count; i++) {
             Particle p = particles.get(i);
             p.life -= dt;
-            if (p.life <= 0f) continue;
+            if (p.life <= 0f) {
+                recycleParticle(p);
+                continue;
+            }
             p.vy += gravity * 0.18f * dt;
             p.vx *= damping;
             p.vy *= damping;
@@ -1569,15 +1581,31 @@ final class GameWorld {
         return -1;
     }
 
+    private void recycleParticle(Particle particle) {
+        if (pooledParticles < particlePool.length) particlePool[pooledParticles++] = particle;
+    }
+
+    private Particle obtainParticle(float x, float y, float vx, float vy,
+                                    float life, float size, int level) {
+        if (pooledParticles == 0) return new Particle(x, y, vx, vy, life, size, level);
+        Particle p = particlePool[--pooledParticles];
+        particlePool[pooledParticles] = null;
+        p.x = x; p.y = y; p.vx = vx; p.vy = vy;
+        p.life = life; p.maxLife = life; p.size = size; p.level = level;
+        return p;
+    }
+
     private void emitParticles(float x, float y, int level, int count, float speedScale) {
         int overflow = particles.size() + count - MAX_PARTICLES;
         if (overflow > 0) {
-            particles.subList(0, Math.min(overflow, particles.size())).clear();
+            int removed = Math.min(overflow, particles.size());
+            for (int i = 0; i < removed; i++) recycleParticle(particles.get(i));
+            particles.subList(0, removed).clear();
         }
         for (int i = 0; i < count; i++) {
             float angle = (float) (Math.PI * 2.0 * i / count + random.nextFloat() * 0.28);
             float speed = worldWidth * (0.13f + random.nextFloat() * 0.19f) * speedScale;
-            particles.add(new Particle(x, y,
+            particles.add(obtainParticle(x, y,
                     (float) Math.cos(angle) * speed,
                     (float) Math.sin(angle) * speed,
                     0.38f + random.nextFloat() * 0.28f,
@@ -1932,6 +1960,7 @@ final class GameWorld {
         float y;
         float radius;
         boolean influenced;
+        int nextSameLevel = -1;
 
         SimBody(int level, float x, float y, float radius, boolean influenced) {
             this.level = level;
@@ -1945,11 +1974,20 @@ final class GameWorld {
     private static final class AiSimulation {
         final ArrayList<SimBody> state = new ArrayList<>();
         final ArrayList<SimBody> storage = new ArrayList<>();
+        final int[] firstByLevel = new int[ThemeData.LEVEL_COUNT];
         int used;
         float score;
         int highestCreated;
 
         void reset() { state.clear(); used = 0; }
+        void indexLevels() {
+            java.util.Arrays.fill(firstByLevel, -1);
+            for (int i = state.size() - 1; i >= 0; i--) {
+                SimBody body = state.get(i);
+                body.nextSameLevel = firstByLevel[body.level];
+                firstByLevel[body.level] = i;
+            }
+        }
         SimBody body(int level, float x, float y, float radius, boolean influenced) {
             if (used == storage.size()) storage.add(new SimBody(level, x, y, radius, influenced));
             SimBody body = storage.get(used++);
@@ -2126,9 +2164,8 @@ final class GameWorld {
             if (a.level <= 2 && topEdge < warningLine + worldWidth * 0.10f) {
                 value -= 95f + (warningLine + worldWidth * 0.10f - topEdge) / worldWidth * 420f;
             }
-            for (int j = i + 1; j < state.size(); j++) {
+            for (int j = a.nextSameLevel; j >= 0; j = state.get(j).nextSameLevel) {
                 SimBody b = state.get(j);
-                if (a.level != b.level) continue;
                 float dx = b.x - a.x;
                 float dy = b.y - a.y;
                 float gap = (float) Math.sqrt(dx * dx + dy * dy) - a.radius - b.radius;
@@ -2221,26 +2258,30 @@ final class GameWorld {
 
         int chain = 0;
         int highestCreated = level;
+        // 每层始终只有一个 influenced 物体：新投放球或它合成后的后继。
+        // 按原 i/j 顺序检查它与其余球，避免每个候选重复扫描所有旧球对。
+        int influencedIndex = sim.size() - 1;
         while (chain < 14) {
             int bestI = -1;
             int bestJ = -1;
             float bestTouch = -Float.MAX_VALUE;
-            for (int i = 0; i < sim.size(); i++) {
-                SimBody a = sim.get(i);
-                if (a.level >= ThemeData.LEVEL_COUNT - 1) continue;
-                for (int j = i + 1; j < sim.size(); j++) {
-                    SimBody b = sim.get(j);
-                    if (a.level != b.level || (!a.influenced && !b.influenced)) continue;
-                    float dx = b.x - a.x;
-                    float dy = b.y - a.y;
-                    float sum = a.radius + b.radius;
-                    float dist = (float) Math.sqrt(Math.max(0.0001f, dx * dx + dy * dy));
-                    float touch = sum * 1.047f - dist;
-                    if (touch >= 0f && touch > bestTouch) {
-                        bestTouch = touch;
-                        bestI = i;
-                        bestJ = j;
-                    }
+            SimBody focus = sim.get(influencedIndex);
+            if (focus.level >= ThemeData.LEVEL_COUNT - 1) break;
+            for (int other = 0; other < sim.size(); other++) {
+                if (other == influencedIndex) continue;
+                SimBody neighbour = sim.get(other);
+                if (focus.level != neighbour.level) continue;
+                float dx = neighbour.x - focus.x;
+                float dy = neighbour.y - focus.y;
+                float sum = focus.radius + neighbour.radius;
+                float reach = sum * 1.047f;
+                if (Math.abs(dx) > reach || Math.abs(dy) > reach) continue;
+                float dist = (float) Math.sqrt(Math.max(0.0001f, dx * dx + dy * dy));
+                float touch = reach - dist;
+                if (touch >= 0f && touch > bestTouch) {
+                    bestTouch = touch;
+                    bestI = Math.min(other, influencedIndex);
+                    bestJ = Math.max(other, influencedIndex);
                 }
             }
             if (bestI < 0) break;
@@ -2256,6 +2297,7 @@ final class GameWorld {
             sim.remove(Math.min(bestI, bestJ));
             float mergedY = aiLandingY(sim, mergedX, mergedRadius);
             sim.add(result.body(newLevel, mergedX, mergedY, mergedRadius, influenced));
+            influencedIndex = sim.size() - 1;
             chain++;
             highestCreated = Math.max(highestCreated, newLevel);
             value += ThemeData.SCORE_VALUES[newLevel] * (24f + newLevel * 3.8f);
@@ -2263,6 +2305,8 @@ final class GameWorld {
             if (newLevel >= 8) value += 620f + newLevel * 205f;
         }
 
+        // 同级索引保留原有 i/j 累加顺序，评分结果不变，只跳过无关等级。
+        result.indexLevels();
         float nearestSame = Float.MAX_VALUE;
         float weightedCenter = 0f;
         float totalWeight = 0f;
@@ -2275,9 +2319,8 @@ final class GameWorld {
             if (topEdge < warningLine) {
                 value -= 760f + (warningLine - topEdge) / worldWidth * 2700f;
             }
-            for (int j = i + 1; j < sim.size(); j++) {
+            for (int j = a.nextSameLevel; j >= 0; j = sim.get(j).nextSameLevel) {
                 SimBody b = sim.get(j);
-                if (a.level != b.level) continue;
                 float dx = b.x - a.x;
                 float dy = b.y - a.y;
                 float gap = (float) Math.sqrt(dx * dx + dy * dy) - a.radius - b.radius;
@@ -2365,7 +2408,9 @@ final class GameWorld {
     }
 
     private static float wrapAngle(float angle) {
+        angle = finite(angle, 0f);
         float twoPi = (float) (Math.PI * 2.0);
+        if (angle > twoPi || angle < -twoPi) angle %= twoPi;
         if (angle > Math.PI) angle -= twoPi;
         if (angle < -Math.PI) angle += twoPi;
         return angle;
@@ -2406,7 +2451,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 无外部素材依赖的游戏音效器。
- * 首次启动时生成很短的 PCM 波形并交给 SoundPool，之后直接复用缓存。
+ * 构建时生成 PCM，手机启动仅异步加载并复用 SoundPool。
  */
 final class GameAudio {
     private static final int SAMPLE_RATE = 44_100;
@@ -2486,15 +2531,17 @@ final class GameAudio {
                     .setAudioAttributes(attributes)
                     .build();
             pool.setOnLoadCompleteListener((soundPool, sampleId, status) -> {
-                if (status != 0) {
-                    pendingSounds.remove(sampleId);
-                    return;
-                }
-                loadedSounds.add(sampleId);
-                PendingSound pending = pendingSounds.remove(sampleId);
-                if (pending != null && !released && !paused
-                        && SystemClock.uptimeMillis() - pending.createdAt <= 180L) {
-                    playLoaded(soundPool, sampleId, pending.volume, pending.priority, pending.rate);
+                synchronized (GameAudio.this) {
+                    if (released || status != 0) {
+                        pendingSounds.remove(sampleId);
+                        return;
+                    }
+                    loadedSounds.add(sampleId);
+                    PendingSound pending = pendingSounds.remove(sampleId);
+                    if (pending != null && !released && !paused
+                            && SystemClock.uptimeMillis() - pending.createdAt <= 180L) {
+                        playLoaded(soundPool, sampleId, pending.volume, pending.priority, pending.rate);
+                    }
                 }
             });
 
@@ -2544,7 +2591,7 @@ final class GameAudio {
         gameOverSound = gameOver;
     }
 
-    void setSoundEnabled(boolean mergeEnabled, boolean dropEnabled) {
+    synchronized void setSoundEnabled(boolean mergeEnabled, boolean dropEnabled) {
         mergeSoundsEnabled = mergeEnabled;
         dropSoundsEnabled = dropEnabled;
         // 设置变化时丢弃尚未加载完成的旧请求，避免关音效后又补播一次。
@@ -2641,7 +2688,7 @@ final class GameAudio {
         playCritical(gameOverSound, 0.48f, 0.96f);
     }
 
-    void pause() {
+    synchronized void pause() {
         paused = true;
         pendingSounds.clear();
         if (soundPool != null && !released) {
@@ -2652,13 +2699,13 @@ final class GameAudio {
         }
     }
 
-    void resume() {
+    synchronized void resume() {
         if (released) return;
         // 暂停时已停止旧提示音，恢复只接收新事件。
         paused = false;
     }
 
-    void release() {
+    synchronized void release() {
         if (released) return;
         released = true;
         pendingSounds.clear();
@@ -2678,7 +2725,7 @@ final class GameAudio {
         play(soundId, volume, rate, 3);
     }
 
-    private void play(int soundId, float volume, float rate, int priority) {
+    private synchronized void play(int soundId, float volume, float rate, int priority) {
         if (soundPool == null || soundId == 0 || released || paused) return;
         float safeVolume = clamp(volume, 0f, 1f);
         float safeRate = clamp(rate, 0.5f, 2f);
@@ -3133,6 +3180,8 @@ final class OrbRenderer {
             | Paint.DITHER_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Path path = new Path();
     private final RectF oval = new RectF();
+    private final float[] pondX = new float[PUDDLE_POINT_COUNT];
+    private final float[] pondY = new float[PUDDLE_POINT_COUNT];
     // 静态主体分层缓存，触手、触毛与水滩边缘保持动态。
     private float animationTime;
     private static final class CachedImage {
@@ -3156,7 +3205,10 @@ final class OrbRenderer {
 
     void draw(Canvas canvas, ThemeData.ThemeKind theme, int level,
               float x, float y, float radius, float angle, int alpha, boolean preview) {
+        if (radius <= 0f || Float.isNaN(radius) || Float.isInfinite(radius)) return;
+        level = Math.max(0, Math.min(ThemeData.LEVEL_COUNT - 1, level));
         int safeAlpha = Math.max(0, Math.min(255, alpha));
+        if (safeAlpha == 0) return;
         // Paint 会在大量绘制路径间复用；每颗球开始前显式复位，避免残留 alpha/filter。
         paint.setAlpha(255);
         stroke.setAlpha(255);
@@ -3179,7 +3231,6 @@ final class OrbRenderer {
         } else if (theme == ThemeData.ThemeKind.WATER) {
             float wobble = (float) Math.sin(animationTime * 2.05f + level * 0.51f) * 0.009f;
             canvas.scale(1f + wobble * 0.55f, 1f - wobble);
-            if (level == 4) drawAnimatedPuddleEdge(canvas, radius, safeAlpha);
         }
         if (theme == ThemeData.ThemeKind.JELLYFISH) {
             // 水母不能使用完全静止的位图缓存，否则触手永远停在同一帧。
@@ -3199,6 +3250,7 @@ final class OrbRenderer {
         } else {
             Bitmap bitmap = obtainOrb(theme, level, radius);
             if (bitmap != null) {
+                bitmapPaint.setAlpha(safeAlpha);
                 float renderedRadius = Math.max(2, Math.round(radius * 2f)) * 0.5f;
                 float fit = radius / renderedRadius;
                 canvas.save();
@@ -3208,8 +3260,14 @@ final class OrbRenderer {
                 canvas.restore();
             } else {
                 // 极端低内存设备仍可直接绘制，不因缓存申请失败而崩溃。
+                resetArtPaints();
                 drawOrbArt(canvas, theme, level, radius, safeAlpha);
             }
+        }
+        // 水纹独立叠在缓存主体之上，不烘焙进位图，也不逐帧重建渐变。
+        if (theme == ThemeData.ThemeKind.WATER) {
+            if (level == 4) drawAnimatedPuddleEdge(canvas, radius, safeAlpha);
+            else if (level == 5) drawAnimatedPondRipples(canvas, radius, safeAlpha);
         }
         canvas.restore();
     }
@@ -3237,7 +3295,10 @@ final class OrbRenderer {
         if (SystemClock.uptimeMillis() < cacheRetryAfter) return null;
         float renderedRadius = radiusKey * 0.5f;
         // 保留原始绘制分辨率和完整外发光；按总字节数限制而非仅限制条目数量。
-        int size = Math.max(8, (int) Math.ceil(renderedRadius * 3.45f) + 4);
+        float diameter = layer == 2 ? 2.10f : layer == 5 ? 2.24f
+                : (layer == 1 || layer == 3) ? 2.44f : layer == 4 ? 2.90f
+                : theme == ThemeData.ThemeKind.WATER ? 2.65f : 3.45f;
+        int size = Math.max(8, (int) Math.ceil(renderedRadius * diameter) + 4);
         long bytes = (long) size * size * 4L;
         if (bytes > cacheBudget) return null;
         while ((cacheBytes + bytes > cacheBudget || orbCache.size() >= MAX_CACHE_ENTRIES)
@@ -3299,6 +3360,8 @@ final class OrbRenderer {
         else if (layer == 2) drawJellyBell(canvas, level, r, alpha);
         else if (layer == 3) drawPlanetCore(canvas, level, r, alpha);
         else if (layer == 4) drawSunAura(canvas, r, alpha);
+        else if (layer == 5) drawPlanulaBody(canvas, r, alpha,
+                ThemeData.primary(theme, level), ThemeData.secondary(theme, level));
         else drawOrbArt(canvas, theme, level, r, alpha);
     }
 
@@ -3833,6 +3896,25 @@ final class OrbRenderer {
 
     private void drawPlanula(Canvas canvas, float r, int alpha,
                              int primary, int secondary, float animationPhase) {
+        drawCachedLayer(canvas, ThemeData.ThemeKind.JELLYFISH, 0, r, alpha, 5);
+        // 幼体边缘用短小纤毛表现，不再是小水母的触手造型。
+        stroke.setStrokeWidth(Math.max(0.9f, r * 0.022f));
+        stroke.setColor(withAlpha(mix(secondary, Color.rgb(22, 53, 118), 0.28f),
+                (int) (alpha * 0.90f)));
+        for (int i = 0; i < 12; i++) {
+            double a = Math.PI * (0.10 + i * 0.80 / 11.0);
+            float sx = (float) Math.cos(a) * r * 0.58f;
+            float sy = (float) Math.sin(a) * r * 0.66f - r * 0.02f;
+            float wag = (float) Math.sin(animationPhase * 1.24f + i * 0.72f) * r * 0.05f;
+            float ex = (float) Math.cos(a) * r * 0.76f + wag * 0.42f;
+            float ey = (float) Math.sin(a) * r * 0.84f + wag * 0.24f;
+            canvas.drawLine(sx, sy, ex, ey, stroke);
+        }
+
+    }
+
+    private void drawPlanulaBody(Canvas canvas, float r, int alpha,
+                                 int primary, int secondary) {
         paint.setShader(new RadialGradient(0f, 0f, r * 1.08f,
                 withAlpha(mix(primary, Color.WHITE, 0.40f), (int) (alpha * 0.54f)),
                 withAlpha(primary, 0), Shader.TileMode.CLAMP));
@@ -3852,20 +3934,6 @@ final class OrbRenderer {
         stroke.setColor(withAlpha(mix(secondary, Color.rgb(17, 48, 88), 0.34f),
                 (int) (alpha * 0.88f)));
         canvas.drawPath(path, stroke);
-
-        // 幼体边缘用短小纤毛表现，不再是小水母的触手造型。
-        stroke.setStrokeWidth(Math.max(0.9f, r * 0.022f));
-        stroke.setColor(withAlpha(mix(secondary, Color.rgb(22, 53, 118), 0.28f),
-                (int) (alpha * 0.90f)));
-        for (int i = 0; i < 12; i++) {
-            double a = Math.PI * (0.10 + i * 0.80 / 11.0);
-            float sx = (float) Math.cos(a) * r * 0.58f;
-            float sy = (float) Math.sin(a) * r * 0.66f - r * 0.02f;
-            float wag = (float) Math.sin(animationPhase * 1.24f + i * 0.72f) * r * 0.05f;
-            float ex = (float) Math.cos(a) * r * 0.76f + wag * 0.42f;
-            float ey = (float) Math.sin(a) * r * 0.84f + wag * 0.24f;
-            canvas.drawLine(sx, sy, ex, ey, stroke);
-        }
 
         paint.setColor(withAlpha(mix(primary, Color.WHITE, 0.18f), (int) (alpha * 0.72f)));
         canvas.drawCircle(0f, -r * 0.08f, r * 0.22f, paint);
@@ -4698,49 +4766,63 @@ final class OrbRenderer {
     }
 
     private void drawMacaron(Canvas canvas, float r, int alpha) {
-        // 采用俯视角，让马卡龙整体严格保持圆形；抹茶壳体与浅色奶油环形成层次。
-        paint.setShader(new RadialGradient(-r * 0.25f, -r * 0.30f, r * 1.02f,
-                new int[]{
-                        withAlpha(Color.rgb(224, 241, 158), alpha),
-                        withAlpha(Color.rgb(151, 194, 76), alpha),
-                        withAlpha(Color.rgb(67, 116, 43), alpha)
-                },
-                new float[]{0f, 0.58f, 1f}, Shader.TileMode.CLAMP));
-        canvas.drawCircle(0f, 0f, r * 0.74f, paint);
-        paint.setShader(null);
-        stroke.setStrokeWidth(Math.max(1f, r * 0.034f));
-        stroke.setColor(withAlpha(Color.rgb(53, 96, 35), (int) (alpha * 0.78f)));
-        canvas.drawCircle(0f, 0f, r * 0.74f, stroke);
-
+        // 三分之二侧视：抹茶饼壳、粗糙裙边与奶油夹心都能在小图标里读清。
         path.reset();
-        path.addCircle(0f, 0f, r * 0.585f, Path.Direction.CW);
-        path.addCircle(0f, 0f, r * 0.505f, Path.Direction.CCW);
-        paint.setShader(new RadialGradient(-r * 0.10f, -r * 0.12f, r * 0.66f,
-                withAlpha(Color.rgb(255, 252, 222), alpha),
-                withAlpha(Color.rgb(224, 211, 154), alpha), Shader.TileMode.CLAMP));
+        path.moveTo(-r * 0.72f, r * 0.13f);
+        path.cubicTo(-r * 0.76f, r * 0.49f, -r * 0.44f, r * 0.73f, 0f, r * 0.73f);
+        path.cubicTo(r * 0.44f, r * 0.73f, r * 0.76f, r * 0.49f, r * 0.72f, r * 0.13f);
+        path.close();
+        paint.setShader(new LinearGradient(0f, r * 0.12f, 0f, r * 0.73f,
+                withAlpha(Color.rgb(172, 205, 106), alpha),
+                withAlpha(Color.rgb(83, 136, 58), alpha), Shader.TileMode.CLAMP));
         canvas.drawPath(path, paint);
         paint.setShader(null);
+        stroke.setShader(null);
+        stroke.setStrokeWidth(Math.max(1f, r * 0.026f));
+        stroke.setColor(withAlpha(Color.rgb(62, 108, 45), (int) (alpha * 0.85f)));
+        canvas.drawPath(path, stroke);
 
-        paint.setShader(new RadialGradient(-r * 0.16f, -r * 0.20f, r * 0.70f,
-                withAlpha(Color.rgb(191, 222, 112), alpha),
-                withAlpha(Color.rgb(91, 145, 52), alpha), Shader.TileMode.CLAMP));
-        canvas.drawCircle(0f, 0f, r * 0.50f, paint);
+        paint.setShader(new LinearGradient(0f, -r * 0.09f, 0f, r * 0.26f,
+                withAlpha(Color.rgb(255, 253, 229), alpha),
+                withAlpha(Color.rgb(235, 219, 173), alpha), Shader.TileMode.CLAMP));
+        canvas.drawRoundRect(-r * 0.72f, -r * 0.10f, r * 0.72f, r * 0.26f,
+                r * 0.11f, r * 0.11f, paint);
         paint.setShader(null);
-
-        // 裙边的小气孔沿圆周分布，仍能看出这是马卡龙而不是普通绿色饼干。
-        paint.setColor(withAlpha(Color.rgb(63, 105, 39), (int) (alpha * 0.65f)));
-        for (int i = 0; i < 18; i++) {
-            double angle = i * Math.PI * 2.0 / 18.0;
-            float rr = r * (0.655f + (i % 3) * 0.010f);
-            canvas.drawCircle((float) Math.cos(angle) * rr,
-                    (float) Math.sin(angle) * rr,
-                    Math.max(0.7f, r * 0.017f), paint);
+        // 饼足使用小颗粒裙边；上下错开，避免看起来像两条机械直线。
+        for (int i = 0; i < 11; i++) {
+            float x = -r * 0.64f + i * r * 0.128f;
+            float size = r * (0.061f + (i % 3) * 0.009f);
+            paint.setColor(withAlpha(Color.rgb(126, 165, 70), alpha));
+            canvas.drawOval(x - size, -r * 0.17f, x + size, -r * 0.015f, paint);
+            paint.setColor(withAlpha(Color.rgb(158, 193, 90), alpha));
+            canvas.drawOval(x - size, r * 0.20f, x + size, r * 0.34f, paint);
         }
-        paint.setColor(withAlpha(Color.WHITE, (int) (alpha * 0.64f)));
-        canvas.drawOval(-r * 0.43f, -r * 0.45f, -r * 0.08f, -r * 0.20f, paint);
-        paint.setColor(withAlpha(Color.rgb(70, 121, 45), (int) (alpha * 0.32f)));
-        canvas.drawCircle(r * 0.21f, r * 0.18f, r * 0.055f, paint);
+
+        path.reset();
+        path.moveTo(-r * 0.74f, -r * 0.12f);
+        path.cubicTo(-r * 0.73f, -r * 0.50f, -r * 0.45f, -r * 0.73f, 0f, -r * 0.74f);
+        path.cubicTo(r * 0.45f, -r * 0.73f, r * 0.73f, -r * 0.50f, r * 0.74f, -r * 0.12f);
+        path.quadTo(0f, r * 0.005f, -r * 0.74f, -r * 0.12f);
+        path.close();
+        paint.setShader(new LinearGradient(-r * 0.30f, -r * 0.74f, r * 0.40f, 0f,
+                new int[]{withAlpha(Color.rgb(230, 243, 173), alpha),
+                        withAlpha(Color.rgb(183, 215, 116), alpha),
+                        withAlpha(Color.rgb(135, 176, 79), alpha)},
+                new float[]{0f, 0.52f, 1f}, Shader.TileMode.CLAMP));
+        canvas.drawPath(path, paint);
+        paint.setShader(null);
+        stroke.setColor(withAlpha(Color.rgb(91, 134, 53), (int) (alpha * 0.85f)));
+        canvas.drawPath(path, stroke);
+        paint.setColor(withAlpha(Color.rgb(251, 255, 222), (int) (alpha * 0.62f)));
+        canvas.drawOval(-r * 0.42f, -r * 0.58f, -r * 0.12f, -r * 0.44f, paint);
+        paint.setColor(withAlpha(Color.rgb(113, 155, 62), (int) (alpha * 0.32f)));
+        for (int i = 0; i < 9; i++) {
+            float x = r * (-0.45f + ((i * 31) % 89) / 100f);
+            float y = r * (-0.37f + ((i * 13) % 19) / 100f);
+            canvas.drawCircle(x, y, Math.max(0.65f, r * 0.011f), paint);
+        }
     }
+
 
     private void drawLargeDonut(Canvas canvas, float r, int alpha) {
         path.reset();
@@ -5784,60 +5866,86 @@ final class OrbRenderer {
     }
 
     private void drawAnimatedPuddleEdge(Canvas canvas, float r, int alpha) {
-        int primary = ThemeData.primary(ThemeData.ThemeKind.WATER, 4);
-        int secondary = ThemeData.secondary(ThemeData.ThemeKind.WATER, 4);
-        float phase = animationTime * 1.18f;
-        float phase2 = -animationTime * 0.79f + 0.64f;
-        float sinPhase = (float) Math.sin(phase);
-        float cosPhase = (float) Math.cos(phase);
-        float sinPhase2 = (float) Math.sin(phase2);
-        float cosPhase2 = (float) Math.cos(phase2);
-        path.reset();
-        for (int i = 0; i < PUDDLE_POINT_COUNT; i++) {
-            float wave5 = PUDDLE_SIN_5[i] * cosPhase + PUDDLE_COS_5[i] * sinPhase;
-            float wave9 = PUDDLE_SIN_9[i] * cosPhase2 + PUDDLE_COS_9[i] * sinPhase2;
-            float radial = 1f + wave5 * 0.023f + wave9 * 0.009f;
-            float x = PUDDLE_COS[i] * r * 0.965f * radial;
-            float y = PUDDLE_SIN[i] * r * 0.95f
-                    * (1f + wave5 * 0.018f + wave9 * 0.009f);
-            if (i == 0) path.moveTo(x, y); else path.lineTo(x, y);
-        }
-        path.close();
-        paint.setStyle(Paint.Style.FILL);
-        paint.setShader(null);
-        paint.setColor(withAlpha(primary, (int) (alpha * 0.24f)));
-        canvas.drawPath(path, paint);
+        // 浅水潭只有一圈偏心的小水纹，岸线本身保持平稳。
+        float cycle = animationTime * 0.36f;
+        cycle -= (float) Math.floor(cycle);
+        float ring = r * (0.09f + cycle * 0.30f);
         stroke.setShader(null);
         stroke.setPathEffect(null);
-        stroke.setStrokeWidth(Math.max(1f, r * 0.027f));
-        stroke.setColor(withAlpha(mix(primary, Color.WHITE, 0.56f),
-                (int) (alpha * 0.82f)));
-        canvas.drawPath(path, stroke);
-        stroke.setStrokeWidth(Math.max(0.8f, r * 0.013f));
-        stroke.setColor(withAlpha(mix(secondary, Color.WHITE, 0.45f),
-                (int) (alpha * 0.42f)));
-        canvas.drawArc(-r * 0.70f, -r * 0.48f, r * 0.70f, r * 0.48f,
-                196f + (float) Math.sin(phase) * 9f, 88f, false, stroke);
+        stroke.setStrokeWidth(Math.max(0.7f, r * 0.016f));
+        stroke.setColor(withAlpha(Color.WHITE, (int) (alpha * (1f - cycle) * 0.68f)));
+        canvas.drawArc(-r * 0.12f - ring, -r * 0.08f - ring * 0.66f,
+                -r * 0.12f + ring, -r * 0.08f + ring * 0.66f,
+                12f, 278f, false, stroke);
     }
 
     private void drawPuddleCore(Canvas canvas, float r, int alpha,
                                 int primary, int secondary) {
-        buildPuddlePath(path, r * 0.935f, r * 0.92f, 0.022f, 0.44f);
-        paint.setShader(new RadialGradient(-r * 0.24f, -r * 0.22f, r * 0.94f,
-                new int[]{
-                        withAlpha(Color.WHITE, (int) (alpha * 0.78f)),
-                        withAlpha(primary, (int) (alpha * 0.78f)),
-                        withAlpha(secondary, (int) (alpha * 0.88f))
-                },
-                new float[]{0f, 0.54f, 1f}, Shader.TileMode.CLAMP));
+        // 近俯视的浅水洼：柔软的不规则边缘、透亮浅底和小卵石。
+        // 主体依旧贴近原碰撞圆，不能为画成扁水面而产生大块隐形碰撞区。
+        buildSmallPondPath(path, r);
+        paint.setShader(new LinearGradient(-r * 0.55f, -r * 0.82f,
+                r * 0.48f, r * 0.92f,
+                new int[]{withAlpha(Color.rgb(195, 250, 232), alpha),
+                        withAlpha(Color.rgb(103, 226, 211), alpha),
+                        withAlpha(Color.rgb(43, 174, 184), alpha)},
+                new float[]{0f, 0.60f, 1f}, Shader.TileMode.CLAMP));
         canvas.drawPath(path, paint);
         paint.setShader(null);
-        paint.setColor(withAlpha(Color.WHITE, (int) (alpha * 0.44f)));
-        canvas.drawOval(-r * 0.43f, -r * 0.34f, -r * 0.08f, -r * 0.20f, paint);
-        stroke.setStrokeWidth(Math.max(0.8f, r * 0.017f));
-        stroke.setColor(withAlpha(Color.rgb(197, 253, 249), (int) (alpha * 0.58f)));
-        canvas.drawArc(-r * 0.46f, -r * 0.21f, r * 0.46f, r * 0.21f,
-                18f, 142f, false, stroke);
+        stroke.setShader(null);
+        stroke.setPathEffect(null);
+        stroke.setStrokeWidth(Math.max(1.1f, r * 0.048f));
+        stroke.setColor(withAlpha(Color.rgb(41, 143, 145), (int) (alpha * 0.90f)));
+        canvas.drawPath(path, stroke);
+        stroke.setStrokeWidth(Math.max(0.8f, r * 0.019f));
+        stroke.setColor(withAlpha(Color.rgb(229, 255, 231), (int) (alpha * 0.90f)));
+        canvas.drawPath(path, stroke);
+
+        // 浅底的两片水光，不使用球面中央的高光团。
+        paint.setColor(withAlpha(Color.rgb(228, 255, 228), (int) (alpha * 0.40f)));
+        path.reset();
+        path.moveTo(-r * 0.72f, -r * 0.24f);
+        path.cubicTo(-r * 0.62f, -r * 0.66f, -r * 0.14f, -r * 0.77f, r * 0.26f, -r * 0.57f);
+        path.cubicTo(-r * 0.18f, -r * 0.59f, -r * 0.48f, -r * 0.43f, -r * 0.72f, -r * 0.24f);
+        path.close();
+        canvas.drawPath(path, paint);
+        paint.setColor(withAlpha(Color.rgb(194, 248, 214), (int) (alpha * 0.42f)));
+        canvas.drawOval(-r * 0.48f, r * 0.36f, r * 0.30f, r * 0.66f, paint);
+        drawPondPebble(canvas, r * 0.23f, r * 0.51f, r * 0.13f, alpha, false);
+        drawPondPebble(canvas, r * 0.47f, r * 0.37f, r * 0.085f, alpha, false);
+        // 一片落在浅水上的小叶，缩略图中也能辨认。
+        paint.setColor(withAlpha(Color.rgb(65, 160, 103), alpha));
+        path.reset();
+        path.moveTo(r * 0.32f, -r * 0.35f);
+        path.quadTo(r * 0.30f, -r * 0.67f, r * 0.67f, -r * 0.57f);
+        path.quadTo(r * 0.68f, -r * 0.30f, r * 0.32f, -r * 0.35f);
+        canvas.drawPath(path, paint);
+        stroke.setStrokeWidth(Math.max(0.65f, r * 0.013f));
+        stroke.setColor(withAlpha(Color.rgb(205, 242, 153), (int) (alpha * 0.90f)));
+        canvas.drawLine(r * 0.34f, -r * 0.37f, r * 0.62f, -r * 0.54f, stroke);
+    }
+
+    private void buildSmallPondPath(Path target, float r) {
+        target.reset();
+        target.moveTo(-r * 0.20f, -r * 0.94f);
+        target.cubicTo(r * 0.12f, -r * 1.00f, r * 0.21f, -r * 0.78f, r * 0.50f, -r * 0.78f);
+        target.cubicTo(r * 0.91f, -r * 0.80f, r * 1.02f, -r * 0.33f, r * 0.91f, -r * 0.03f);
+        target.cubicTo(r * 0.75f, r * 0.21f, r * 1.02f, r * 0.49f, r * 0.61f, r * 0.72f);
+        target.cubicTo(r * 0.34f, r * 0.86f, r * 0.22f, r * 0.96f, -r * 0.12f, r * 0.94f);
+        target.cubicTo(-r * 0.44f, r * 0.94f, -r * 0.43f, r * 0.71f, -r * 0.69f, r * 0.62f);
+        target.cubicTo(-r * 1.00f, r * 0.48f, -r * 0.96f, r * 0.20f, -r * 0.89f, -r * 0.02f);
+        target.cubicTo(-r * 1.01f, -r * 0.40f, -r * 0.64f, -r * 0.88f, -r * 0.20f, -r * 0.94f);
+        target.close();
+    }
+
+    private void drawPondPebble(Canvas canvas, float x, float y, float r, int alpha, boolean shore) {
+        paint.setShader(null);
+        paint.setColor(withAlpha(shore ? Color.rgb(91, 139, 147) : Color.rgb(79, 169, 154),
+                (int) (alpha * 0.88f)));
+        canvas.drawOval(x - r, y - r * 0.60f, x + r, y + r * 0.68f, paint);
+        paint.setColor(withAlpha(shore ? Color.rgb(193, 216, 203) : Color.rgb(177, 226, 191),
+                (int) (alpha * 0.92f)));
+        canvas.drawOval(x - r * 0.77f, y - r * 0.60f, x + r * 0.70f, y + r * 0.28f, paint);
     }
 
     private void buildPuddlePath(Path target, float radiusX, float radiusY,
@@ -5855,7 +5963,17 @@ final class OrbRenderer {
             float x = PUDDLE_COS[i] * radiusX * modulation;
             float y = PUDDLE_SIN[i] * radiusY
                     * (1f + wave5 * roughness * 0.52f);
-            if (i == 0) target.moveTo(x, y); else target.lineTo(x, y);
+            pondX[i] = x;
+            pondY[i] = y;
+        }
+        int last = PUDDLE_POINT_COUNT - 1;
+        target.moveTo((pondX[last] + pondX[0]) * 0.5f,
+                (pondY[last] + pondY[0]) * 0.5f);
+        for (int i = 0; i < PUDDLE_POINT_COUNT; i++) {
+            int next = (i + 1) % PUDDLE_POINT_COUNT;
+            target.quadTo(pondX[i], pondY[i],
+                    (pondX[i] + pondX[next]) * 0.5f,
+                    (pondY[i] + pondY[next]) * 0.5f);
         }
         target.close();
     }
@@ -5930,31 +6048,49 @@ final class OrbRenderer {
 
     private void drawWaterPond(Canvas canvas, float r, int alpha,
                                int primary, int secondary) {
-        buildPuddlePath(path, r * 0.945f, r * 0.925f, 0.022f, 0.62f);
-        paint.setShader(new RadialGradient(-r * 0.24f, -r * 0.26f, r * 1.10f,
-                new int[]{
-                        withAlpha(mix(primary, Color.WHITE, 0.58f), (int) (alpha * 0.92f)),
-                        withAlpha(primary, (int) (alpha * 0.94f)),
-                        withAlpha(secondary, (int) (alpha * 0.96f))
-                },
-                new float[]{0f, 0.53f, 1f}, Shader.TileMode.CLAMP));
+        // 大水潭采用深蓝水心、宽浅滩和岩岸，与浅绿的小水洼分开。
+        buildPuddlePath(path, r * 0.955f, r * 0.955f, 0.018f, 0.62f);
+        paint.setShader(new LinearGradient(0f, -r, r * 0.35f, r,
+                withAlpha(Color.rgb(116, 225, 216), alpha),
+                withAlpha(Color.rgb(32, 153, 176), alpha), Shader.TileMode.CLAMP));
         canvas.drawPath(path, paint);
         paint.setShader(null);
-        stroke.setStrokeWidth(Math.max(1.1f, r * 0.030f));
-        stroke.setColor(withAlpha(mix(primary, Color.WHITE, 0.48f),
-                (int) (alpha * 0.82f)));
+        stroke.setShader(null);
+        stroke.setPathEffect(null);
+        stroke.setStrokeWidth(Math.max(1.3f, r * 0.045f));
+        stroke.setColor(withAlpha(Color.rgb(31, 113, 142), alpha));
         canvas.drawPath(path, stroke);
-        stroke.setStrokeCap(Paint.Cap.ROUND);
-        for (int i = 0; i < 3; i++) {
-            float ring = r * (0.18f + i * 0.14f);
-            oval.set(-ring, -ring * 0.37f, ring, ring * 0.37f);
-            stroke.setStrokeWidth(Math.max(0.8f, r * (0.018f + i * 0.003f)));
-            stroke.setColor(withAlpha(i == 0 ? Color.WHITE : Color.rgb(151, 244, 239),
-                    (int) (alpha * (0.70f - i * 0.12f))));
-            canvas.drawOval(oval, stroke);
-        }
-        paint.setColor(withAlpha(Color.WHITE, (int) (alpha * 0.42f)));
-        canvas.drawOval(-r * 0.48f, -r * 0.44f, -r * 0.12f, -r * 0.29f, paint);
+        stroke.setStrokeWidth(Math.max(0.8f, r * 0.018f));
+        stroke.setColor(withAlpha(Color.rgb(193, 250, 223), (int) (alpha * 0.92f)));
+        canvas.drawPath(path, stroke);
+
+        buildPuddlePath(path, r * 0.78f, r * 0.82f, 0.035f, 0.30f);
+        paint.setShader(new RadialGradient(r * 0.15f, r * 0.18f, r * 1.03f,
+                new int[]{withAlpha(Color.rgb(18, 89, 156), alpha),
+                        withAlpha(Color.rgb(24, 143, 187), alpha),
+                        withAlpha(Color.rgb(77, 205, 204), alpha)},
+                new float[]{0f, 0.62f, 1f}, Shader.TileMode.CLAMP));
+        canvas.drawPath(path, paint);
+        paint.setShader(null);
+        stroke.setStrokeWidth(Math.max(0.8f, r * 0.017f));
+        stroke.setColor(withAlpha(Color.rgb(146, 240, 226), (int) (alpha * 0.48f)));
+        canvas.drawPath(path, stroke);
+        // 岩岸只占边缘，水面和碰撞边界仍清楚可见。
+        drawPondPebble(canvas, -r * 0.62f, -r * 0.61f, r * 0.16f, alpha, true);
+        drawPondPebble(canvas, -r * 0.38f, -r * 0.80f, r * 0.11f, alpha, true);
+        drawPondPebble(canvas, r * 0.53f, r * 0.66f, r * 0.13f, alpha, true);
+        stroke.setStrokeWidth(Math.max(0.9f, r * 0.020f));
+        stroke.setColor(withAlpha(Color.rgb(103, 189, 141), alpha));
+        path.reset();
+        path.moveTo(r * 0.69f, r * 0.51f);
+        path.quadTo(r * 0.72f, r * 0.31f, r * 0.63f, r * 0.17f);
+        path.moveTo(r * 0.70f, r * 0.51f);
+        path.quadTo(r * 0.79f, r * 0.36f, r * 0.85f, r * 0.31f);
+        canvas.drawPath(path, stroke);
+        stroke.setColor(withAlpha(Color.WHITE, (int) (alpha * 0.66f)));
+        stroke.setStrokeWidth(Math.max(0.8f, r * 0.025f));
+        canvas.drawArc(-r * 0.56f, -r * 0.50f, r * 0.56f, r * 0.47f,
+                208f, 48f, false, stroke);
     }
 
     private void drawAnimatedPondRipples(Canvas canvas, float r, int alpha) {
@@ -5962,15 +6098,15 @@ final class OrbRenderer {
         stroke.setPathEffect(null);
         stroke.setStrokeCap(Paint.Cap.ROUND);
         for (int i = 0; i < 3; i++) {
-            float cycle = animationTime * 0.28f + i * 0.333f;
+            float cycle = animationTime * 0.24f + i / 3f;
             cycle -= (float) Math.floor(cycle);
-            float ring = r * (0.16f + cycle * 0.49f);
-            oval.set(-ring, -ring * 0.37f, ring, ring * 0.37f);
+            float ring = r * (0.10f + cycle * 0.55f);
+            oval.set(-ring, -ring * 0.73f + r * 0.08f,
+                    ring, ring * 0.73f + r * 0.08f);
             stroke.setStrokeWidth(Math.max(0.8f, r * 0.016f));
-            stroke.setColor(withAlpha(i == 1
-                            ? Color.rgb(255, 223, 245) : Color.rgb(191, 255, 249),
-                    (int) (alpha * (1f - cycle) * 0.48f)));
-            canvas.drawOval(oval, stroke);
+            stroke.setColor(withAlpha(Color.rgb(192, 249, 255),
+                    (int) (alpha * (1f - cycle) * 0.66f)));
+            canvas.drawArc(oval, 8f, 294f, false, stroke);
         }
     }
 
@@ -6225,6 +6361,7 @@ final class GameView extends View {
     private static final float SIMULATION_STEP = 1f / 120f;
     private static final int REPLAY_EVENT_DROP = 0;
     private static final int REPLAY_EVENT_REMOVE = 1;
+    private static final int REPLAY_EVENT_SETTINGS = 2;
 
     private static final class ReplayEvent {
         final float time;
@@ -6504,7 +6641,8 @@ final class GameView extends View {
     private long runSeed;
     private float runElapsed;
     private float liveAccumulator;
-    private int runReplayVersion = 2;
+    private int runReplayVersion = 3;
+    private int runInitialEffectFlags;
     private int encodedEventCount = -1;
     private String encodedEventCache = "[]";
     private String cachedReplayJson;
@@ -6973,7 +7111,8 @@ final class GameView extends View {
     private void beginRunRecording(long seed) {
         runSeed = seed;
         runElapsed = 0f;
-        runReplayVersion = 2;
+        runReplayVersion = 3;
+        runInitialEffectFlags = effectFlags();
         liveAccumulator = 0f;
         encodedEventCount = -1;
         runReplayEvents.clear();
@@ -7023,7 +7162,9 @@ final class GameView extends View {
     }
 
     private void saveCurrentBestReplay() {
-        if (aiMode || replayMode || !runReplayRecordable || runReplayEvents.isEmpty()) return;
+        // 菜单已经可以切换主题；此时 world 仍是上一局，不能写入新主题的回放键。
+        if (screenState != ScreenState.GAME || aiMode || replayMode
+                || !runReplayRecordable || runReplayEvents.isEmpty()) return;
         int score = world.score();
         if (score <= 0 || score < loadBest(selectedTheme, selectedMode)) return;
         ReplayRecord record = new ReplayRecord();
@@ -7031,11 +7172,11 @@ final class GameView extends View {
         record.seed = runSeed;
         record.duration = Math.max(runElapsed, 0.10f);
         record.score = score;
-        record.tide = tideEnabled;
-        record.wormhole = wormholeEnabled;
-        record.candy = candyBlessingEnabled;
-        record.bacteria = bacteriaDivisionEnabled;
-        record.tornado = waterTornadoEnabled;
+        record.tide = (runInitialEffectFlags & 1) != 0;
+        record.wormhole = (runInitialEffectFlags & 2) != 0;
+        record.candy = (runInitialEffectFlags & 4) != 0;
+        record.bacteria = (runInitialEffectFlags & 8) != 0;
+        record.tornado = (runInitialEffectFlags & 16) != 0;
         record.events.addAll(runReplayEvents);
         String encoded = record.encode();
         if (encoded != null) preferences.edit()
@@ -7194,8 +7335,12 @@ final class GameView extends View {
                 x = event.rawX;
                 y = event.rawY;
             }
-            if (event.type == REPLAY_EVENT_REMOVE) {
-                world.removeBodyAt(x, y);
+            if (event.type == REPLAY_EVENT_SETTINGS) {
+                applyEffectFlags(event.level);
+            } else if (event.type == REPLAY_EVENT_REMOVE) {
+                if (world.removeBodyAt(x, y) >= 0) {
+                    candyBlessingCount = Math.max(0, candyBlessingCount - 1);
+                }
             } else {
                 world.drop(event.level, x);
                 if (feedback) gameAudio.playDrop(selectedTheme);
@@ -8251,13 +8396,12 @@ final class GameView extends View {
             float jellyPhaseOffset = 0f;
             if (selectedTheme == ThemeData.ThemeKind.JELLYFISH) {
                 // 以极小幅度表现水母生命感；物理圆心仍保持稳定，仅合成判定会参考这份微漂移。
-                jellyPhaseOffset = body.id * 0.6180339f;
-                float lifePhase = visualClock * (0.43f + (body.id % 5L) * 0.018f)
+                jellyPhaseOffset = (body.id % 97L) * 0.6180339f;
+                float lifePhase = body.age * (0.43f + (body.id % 5L) * 0.018f)
                         + jellyPhaseOffset;
-                driftX = (float) Math.sin(lifePhase)
-                        * Math.min(dp(1.25f), body.radius * 0.024f);
-                driftY = (float) Math.cos(lifePhase * 0.73f + body.level * 0.31f)
-                        * Math.min(dp(0.85f), body.radius * 0.017f);
+                // 与物理合成判定共用同一偏移，恢复存档后也不会突然换相位。
+                driftX = body.mergeOffsetX;
+                driftY = body.mergeOffsetY;
                 visualAngle += (float) Math.sin(lifePhase * 0.61f) * 0.012f;
             }
             canvas.save();
@@ -8962,20 +9106,31 @@ final class GameView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
+        if (disposed || !running) return true;
         int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN) activePointerId = event.getPointerId(0);
-        int pointerIndex = activePointerId < 0 ? 0 : event.findPointerIndex(activePointerId);
-        if (action == MotionEvent.ACTION_POINTER_UP
-                && event.getPointerId(event.getActionIndex()) == activePointerId) {
-            activePointerId = -1;
-            aiming = false;
-            replayDragging = false;
+        if (action == MotionEvent.ACTION_CANCEL) {
+            cancelTouchGesture();
             invalidate();
             return true;
         }
-        if (pointerIndex < 0) return true;
+        if (action == MotionEvent.ACTION_DOWN) activePointerId = event.getPointerId(0);
+        // 主手指离开后忽略剩余手指，直到下一次全新的 DOWN。
+        if (activePointerId < 0) return true;
+        int pointerIndex = event.findPointerIndex(activePointerId);
+        if (action == MotionEvent.ACTION_POINTER_UP
+                && event.getPointerId(event.getActionIndex()) == activePointerId) {
+            cancelTouchGesture();
+            invalidate();
+            return true;
+        }
+        if (pointerIndex < 0) {
+            cancelTouchGesture();
+            invalidate();
+            return true;
+        }
         float x = event.getX(pointerIndex);
         float y = event.getY(pointerIndex);
+        if (action == MotionEvent.ACTION_UP) activePointerId = -1;
 
         if (screenState == ScreenState.MENU) {
             if (event.getActionMasked() == MotionEvent.ACTION_UP) {
@@ -9177,6 +9332,7 @@ final class GameView extends View {
                 return performClick();
             }
             if (guideRect.contains(x, y)) {
+                aiming = false;
                 guideEnabled = !guideEnabled;
                 vibrate(8);
                 invalidate();
@@ -9295,9 +9451,14 @@ final class GameView extends View {
         return false;
     }
 
-    void pauseLoop() {
+    private void cancelTouchGesture() {
         aiming = false;
         activePointerId = -1;
+        replayDragging = false;
+    }
+
+    void pauseLoop() {
+        cancelTouchGesture();
         cancelAiPlanning();
         gameAudio.pause();
         if (!aiMode && !replayMode) {
@@ -9336,9 +9497,19 @@ final class GameView extends View {
         running = false;
         clearBackgroundCache();
         orbRenderer.clearCache();
+        cancelTouchGesture();
+        lastFrameNanos = 0L;
+        gameAudio.pause();
         // View 可能只是因窗口切换而暂时脱离；此时释放 SoundPool 会造成重新挂载后永久无声。
         // 真正的资源释放统一交给 Activity.onDestroy()。
         super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (!disposed && getContext() instanceof MainActivity
+                && ((MainActivity) getContext()).isGameResumed()) resumeLoop();
     }
 
     void trimMemory() {
@@ -9346,6 +9517,29 @@ final class GameView extends View {
         orbRenderer.clearCache();
         cachedReplayJson = null;
         cachedReplayRecord = null;
+    }
+
+    private int effectFlags() {
+        return (tideEnabled ? 1 : 0) | (wormholeEnabled ? 2 : 0)
+                | (candyBlessingEnabled ? 4 : 0) | (bacteriaDivisionEnabled ? 8 : 0)
+                | (waterTornadoEnabled ? 16 : 0);
+    }
+
+    private void applyEffectFlags(int flags) {
+        tideEnabled = (flags & 1) != 0;
+        wormholeEnabled = (flags & 2) != 0;
+        candyBlessingEnabled = (flags & 4) != 0;
+        bacteriaDivisionEnabled = (flags & 8) != 0;
+        waterTornadoEnabled = (flags & 16) != 0;
+        world.setBacteriaDivisionEnabled(bacteriaDivisionEnabled);
+    }
+
+    private int savedEffectFlags(String prefix) {
+        return (preferences.getBoolean(prefix + "_run_tide", tideEnabled) ? 1 : 0)
+                | (preferences.getBoolean(prefix + "_run_wormhole", wormholeEnabled) ? 2 : 0)
+                | (preferences.getBoolean(prefix + "_run_candy", candyBlessingEnabled) ? 4 : 0)
+                | (preferences.getBoolean(prefix + "_run_bacteria", bacteriaDivisionEnabled) ? 8 : 0)
+                | (preferences.getBoolean(prefix + "_run_tornado", waterTornadoEnabled) ? 16 : 0);
     }
 
     private boolean hasActiveSave(ThemeData.ThemeKind theme, ThemeData.GameMode mode) {
@@ -9417,6 +9611,7 @@ final class GameView extends View {
                 .putInt(prefix + "_tornado_direction", waterTornadoDirection)
                 .putInt(prefix + "_tornado_bursts", waterTornadoBurstCount)
                 .putInt(prefix + "_run_version", runReplayVersion)
+                .putInt(prefix + "_run_initial_effects", runInitialEffectFlags)
                 .putBoolean(prefix + "_run_tide", tideEnabled)
                 .putBoolean(prefix + "_run_wormhole", wormholeEnabled)
                 .putBoolean(prefix + "_run_candy", candyBlessingEnabled)
@@ -9486,6 +9681,8 @@ final class GameView extends View {
                 && runSeed != 0L;
         decodeRunEvents(preferences.getString(prefix + "_run_events", ""));
         runReplayVersion = preferences.getInt(prefix + "_run_version", 1);
+        runInitialEffectFlags = preferences.getInt(prefix + "_run_initial_effects",
+                savedEffectFlags(prefix));
         visualClock = Math.max(0f, preferences.getFloat(prefix + "_visual_clock", 0f));
         liveAccumulator = 0f;
         if (preferences.contains(prefix + "_effect_random")) {
@@ -9500,15 +9697,10 @@ final class GameView extends View {
             waterTornadoBurstCount = Math.max(0, Math.min(3,
                     preferences.getInt(prefix + "_tornado_bursts", 0)));
         }
-        // 保留旧局原有的回放入口；旧格式或中途切换规则的记录沿用兼容回放。
-        // 完整确定性的 v2 记录从本版本新开局开始，不能凭空补齐旧局缺失的随机状态。
-        if (runReplayVersion >= 2 && (
-                preferences.getBoolean(prefix + "_run_tide", tideEnabled) != tideEnabled
-                || preferences.getBoolean(prefix + "_run_wormhole", wormholeEnabled) != wormholeEnabled
-                || preferences.getBoolean(prefix + "_run_candy", candyBlessingEnabled) != candyBlessingEnabled
-                || preferences.getBoolean(prefix + "_run_bacteria", bacteriaDivisionEnabled) != bacteriaDivisionEnabled
-                || preferences.getBoolean(prefix + "_run_tornado", waterTornadoEnabled) != waterTornadoEnabled)) {
-            runReplayVersion = 1;
+        // 菜单允许中途更改规则；记录切换时刻，不能把整段历史按最终开关重演。
+        if (runReplayRecordable && savedEffectFlags(prefix) != effectFlags()) {
+            recordRunEvent(REPLAY_EVENT_SETTINGS, effectFlags(), worldLeft, worldTop);
+            if (runReplayVersion >= 2) runReplayVersion = 3;
         }
         if (!runReplayRecordable) runReplayEvents.clear();
         lastFrameNanos = System.nanoTime();
@@ -9544,6 +9736,7 @@ final class GameView extends View {
                 .remove(prefix + "_tornado_direction")
                 .remove(prefix + "_tornado_bursts")
                 .remove(prefix + "_run_version")
+                .remove(prefix + "_run_initial_effects")
                 .remove(prefix + "_run_tide")
                 .remove(prefix + "_run_wormhole")
                 .remove(prefix + "_run_candy")
